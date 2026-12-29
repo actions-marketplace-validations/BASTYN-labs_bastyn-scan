@@ -3,7 +3,7 @@ members = ["crates/bastyn-cli", "crates/bastyn-core"]
 resolver = "3"
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ keywords = ["security", "sast", "static-analysis", "scanner", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-bastyn-core = { path = "crates/bastyn-core", version = "0.8.0" }
+bastyn-core = { path = "crates/bastyn-core", version = "0.9.0" }
 
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
@@ -30,8 +30,8 @@ thiserror = "2.0"
 # do not use out of the binary. Python, TypeScript (which also covers Tsx --
 # see crates/bastyn-core/src/rules/engine.rs module docs) and JavaScript
 # (which also covers its own Jsx dialect) are the only grammars enabled.
-ast-grep-core = "0.50"
-ast-grep-language = { version = "0.50", default-features = false, features = ["tree-sitter-python", "tree-sitter-typescript", "tree-sitter-javascript"] }
+ast-grep-core = "0.51"
+ast-grep-language = { version = "0.51", default-features = false, features = ["tree-sitter-python", "tree-sitter-typescript", "tree-sitter-javascript"] }
 serde_yaml_ng = "0.10"
 toml = "1.1"
 # Data parallelism for the per-file analysis pass. `par_iter().collect()` over

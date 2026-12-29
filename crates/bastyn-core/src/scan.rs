@@ -17,12 +17,16 @@ use crate::finding::{Finding, Kind};
 use crate::generated;
 use crate::infra;
 use crate::inspect::{Limits, remote};
+use crate::instruction_hazard::{self, inspect as inspect_hazards};
 use crate::instructions;
 use crate::mcp;
 use crate::observe::{Observer, Phase, Silent};
 use crate::provider_token;
 use crate::report::{Coverage, CoveredSkip, CveStatus, Report, Skip, Summary};
-use crate::rules::{RuleSet, ScanOutcome, SourceLanguage, scan_source_checked};
+use crate::rules::{
+    RuleSet, ScanOutcome, SourceLanguage, UnresolvedSink, scan_source_checked,
+    scan_source_unresolved,
+};
 use crate::skill;
 use crate::walk::{WalkOptions, collect_files};
 
@@ -103,6 +107,46 @@ fn inspect_remote_servers(
         remote::write_snapshots(dir, &outcome.snapshots)?;
     }
     Ok(())
+}
+
+/// List every Python `flow:` rule candidate under `root` whose value's
+/// provenance could not be proven, in file order.
+///
+/// A debugging aid for measuring where recall is lost on real repositories.
+/// It is a separate pass over the tree and is not used by [`scan`]: it never
+/// affects findings, the report or exit codes. Files that cannot be read, and
+/// files the scan treats as generated, are skipped silently; the normal scan
+/// already reports them.
+///
+/// # Errors
+///
+/// Returns an error when the tree cannot be walked or the embedded rules do
+/// not load.
+pub fn collect_unresolved_sinks(root: &Path, walk: &WalkOptions) -> Result<Vec<UnresolvedSink>> {
+    let walked = collect_files(root, walk)?;
+    let ruleset = RuleSet::embedded().map_err(|source| Error::Rules {
+        source: Box::new(source),
+    })?;
+    // An indexed parallel `collect` keeps file order, so the output does not
+    // depend on thread scheduling.
+    let per_file: Vec<Vec<UnresolvedSink>> = walked
+        .files
+        .par_iter()
+        .map(|relative| {
+            if SourceLanguage::from_path(relative) != Some(SourceLanguage::Python) {
+                return Vec::new();
+            }
+            let full = root.join(relative);
+            if generated::inspect(&full).is_some() {
+                return Vec::new();
+            }
+            std::fs::read_to_string(&full).map_or_else(
+                |_| Vec::new(),
+                |contents| scan_source_unresolved(&ruleset, relative, &contents),
+            )
+        })
+        .collect();
+    Ok(per_file.into_iter().flatten().collect())
 }
 
 /// Scan `root`, reporting progress to `observer`.
@@ -263,6 +307,7 @@ fn is_analysed(relative: &Path, skill_dirs: &BTreeSet<PathBuf>) -> bool {
         || mcp::is_mcp_config(relative)
         || mcp::is_tools_snapshot(relative)
         || cve::is_manifest(relative)
+        || cve::is_lockfile(relative)
         || infra::is_infra_file(relative)
         || instructions::is_instruction_file(relative)
         || skill::is_skill_file(relative)
@@ -286,6 +331,11 @@ struct Analysis {
     scanned: usize,
     /// The paths covered per agent-file kind, in file order.
     coverage: Coverage,
+    /// What each parsed manifest declared, in file order, held back until
+    /// every lockfile is known.
+    manifests: Vec<cve::ManifestInput>,
+    /// Every lockfile read, parsed or not, in file order.
+    lockfiles: Vec<Result<cve::Lockfile, cve::LockError>>,
 }
 
 /// The agent-file kinds one file was successfully read as.
@@ -315,6 +365,10 @@ struct FileAnalysis {
     findings: Vec<Finding>,
     dependencies: Vec<Dependency>,
     unresolved_dependencies: Vec<UnresolvedDependency>,
+    /// The manifest's declarations, when this file is a manifest that parsed.
+    manifest: Option<cve::ManifestInput>,
+    /// The parse result, when this file is a lockfile.
+    lockfile: Option<Result<cve::Lockfile, cve::LockError>>,
     skipped: Vec<Skip>,
     /// Which agent-file kinds this file was read as, for [`Report::coverage`].
     covered: Covered,
@@ -388,6 +442,8 @@ fn analyse(
         out.dependencies.extend(file.dependencies);
         out.unresolved_dependencies
             .extend(file.unresolved_dependencies);
+        out.manifests.extend(file.manifest);
+        out.lockfiles.extend(file.lockfile);
         out.skipped.extend(file.skipped);
         out.scanned += usize::from(file.scanned);
         if let Some(path) = file.covered_path {
@@ -407,6 +463,42 @@ fn analyse(
                 out.coverage.instruction_files.push(path);
             }
         }
+    }
+
+    reconcile_dependencies(out);
+}
+
+/// Combine the manifests and lockfiles gathered by [`analyse`] into the
+/// pending CVE query and the skip list.
+///
+/// A lockfile that applies to a manifest supplies the resolved versions,
+/// transitive packages included. A manifest with no applicable lockfile, or a
+/// name the lockfile does not know, keeps the manifest handling: an exact pin
+/// is queried, a range is listed as unpinned.
+fn reconcile_dependencies(out: &mut Analysis) {
+    let reconciled = cve::reconcile(&out.manifests, &out.lockfiles);
+    out.dependencies.extend(reconciled.dependencies);
+    for gap in &reconciled.gaps {
+        out.skipped.insert(Skip::unpinned(
+            format!("{}:{}", display_path(&gap.file), gap.line),
+            gap.name.clone(),
+            &gap.constraint,
+        ));
+    }
+    for source in &reconciled.unresolved_sources {
+        out.skipped.insert(Skip::unresolved_source(
+            format!("{}:{}", display_path(&source.file), source.line),
+            source.name.clone(),
+            &source.source,
+        ));
+    }
+    for error in &reconciled.lock_errors {
+        out.skipped.insert(match error {
+            cve::LockError::Malformed { file, .. } => Skip::unparseable(display_path(file)),
+            cve::LockError::Unsupported { file, reason } => {
+                Skip::unsupported_lockfile(display_path(file), reason)
+            }
+        });
     }
 }
 
@@ -448,6 +540,52 @@ fn biggest_first(root: &Path, files: &[PathBuf], skill_dirs: &BTreeSet<PathBuf>)
     schedule
 }
 
+/// Which of the instruction-text analysers claim a file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextKinds {
+    /// The file name is an agent instruction file.
+    pub(crate) instruction_file: bool,
+    /// The file is a `SKILL.md` manifest.
+    pub(crate) skill_file: bool,
+    /// The file is a text file of a skill.
+    pub(crate) skill_reference: bool,
+}
+
+/// The instruction, skill manifest and skill reference checks over one file's
+/// text. Shared by the full scan and the watch engine so both run the same
+/// analysers.
+pub(crate) fn inspect_instruction_text(
+    relative: &Path,
+    contents: &str,
+    kinds: TextKinds,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    // A skill reference file gets the hidden-Unicode check from
+    // `skill::inspect_reference` below, so it is not scanned for it twice when
+    // its name is also an instruction file name.
+    if kinds.instruction_file && !kinds.skill_reference {
+        // An agent instruction file (or an MCP config, which can inline
+        // a tool description too) is text a human reviews but a model
+        // also reads -- the one place a hidden Unicode payload matters.
+        findings.extend(instructions::inspect(relative, contents));
+    }
+
+    if kinds.skill_file {
+        // A SKILL.md manifest: frontmatter completeness, embedded prompt
+        // injection, and excessive-agency language -- see `crate::skill`.
+        findings.extend(skill::inspect(relative, contents));
+    }
+
+    if kinds.skill_reference {
+        // A text file of a skill, read by the agent when the skill points to
+        // it: the phrase and hidden Unicode checks, not the manifest checks.
+        findings.extend(skill::inspect_reference(relative, contents));
+    }
+
+    findings
+}
+
 /// Run every analyser that claims `relative` over it.
 ///
 /// `None` when no analyser wants the file at all — it is never opened, and
@@ -462,6 +600,7 @@ fn analyse_file(
     let mcp_config = mcp::is_mcp_config(relative);
     let tools_snapshot = mcp::is_tools_snapshot(relative);
     let manifest = cve::is_manifest(relative);
+    let lockfile = cve::is_lockfile(relative);
     let infra_file = infra::is_infra_file(relative);
     let instruction_file = instructions::is_instruction_file(relative);
     let skill_file = skill::is_skill_file(relative);
@@ -469,7 +608,8 @@ fn analyse_file(
     let skill_script = skill::is_skill_script(relative, skill_dirs);
     let env_file = dotenv::is_env_file(relative);
     let claimed_by_analyser =
-        mcp_config || tools_snapshot || manifest || infra_file || instruction_file || skill_file;
+        mcp_config || tools_snapshot || infra_file || instruction_file || skill_file;
+    let claimed_by_analyser = claimed_by_analyser || manifest || lockfile;
     if source_language.is_none()
         && !claimed_by_analyser
         && !skill_reference
@@ -571,32 +711,22 @@ fn analyse_file(
     out.covered.instruction_file =
         instruction_file && !mcp_config && !skill_file && !skill_reference;
 
-    // A skill reference file gets the hidden-Unicode check from
-    // `skill::inspect_reference` below, so it is not scanned for it twice when
-    // its name is also an instruction file name.
-    if instruction_file && !skill_reference {
-        // An agent instruction file (or an MCP config, which can inline
-        // a tool description too) is text a human reviews but a model
-        // also reads -- the one place a hidden Unicode payload matters.
-        out.findings
-            .extend(instructions::inspect(relative, &contents));
-    }
-
-    if skill_file {
-        // A SKILL.md manifest: frontmatter completeness, embedded prompt
-        // injection, and excessive-agency language -- see `crate::skill`.
-        out.findings.extend(skill::inspect(relative, &contents));
-    }
-
-    if skill_reference {
-        // A text file of a skill, read by the agent when the skill points to
-        // it: the phrase and hidden Unicode checks, not the manifest checks.
-        out.findings
-            .extend(skill::inspect_reference(relative, &contents));
-    }
+    out.findings.extend(inspect_instruction_text(
+        relative,
+        &contents,
+        TextKinds {
+            instruction_file,
+            skill_file,
+            skill_reference,
+        },
+    ));
 
     if skill_script {
         out.findings.extend(skill::scan_script(relative, &contents));
+    }
+
+    if instruction_hazard::is_hazard_target(relative, skill_dirs) {
+        out.findings.extend(inspect_hazards(relative, &contents));
     }
 
     if env_file {
@@ -609,6 +739,10 @@ fn analyse_file(
 
     if manifest {
         collect_dependencies(relative, &contents, &mut out);
+    }
+
+    if lockfile {
+        out.lockfile = Some(parse_lockfile_at(root, relative, &contents));
     }
 
     Some(out)
@@ -639,22 +773,45 @@ fn add_provider_tokens(
         .extend(provider_token::inspect(relative, contents, &reported));
 }
 
-/// Parse one dependency manifest into the pending CVE query.
+/// Parse the lockfile at `relative`.
+///
+/// A classic `yarn.lock` does not record its workspace layout, so its sibling
+/// `package.json` is read for the workspace globs. Best effort: without it the
+/// lockfile is parsed on its own.
+fn parse_lockfile_at(
+    root: &Path,
+    relative: &Path,
+    contents: &str,
+) -> Result<cve::Lockfile, cve::LockError> {
+    let sibling = relative
+        .file_name()
+        .is_some_and(|name| name == "yarn.lock")
+        .then(|| {
+            let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+            std::fs::read_to_string(root.join(parent).join("package.json")).ok()
+        })
+        .flatten();
+    cve::parse_lockfile(relative, contents, sibling.as_deref())
+}
+
+/// Parse one dependency manifest and record what it declares.
+///
+/// Nothing is queried or listed as unpinned here: whether a lockfile resolves
+/// a range is only known once every file has been read, so
+/// [`reconcile_dependencies`] decides that. The ranges are still kept in
+/// `unresolved_dependencies`, which `BAS-LLM04-001` reads directly.
 fn collect_dependencies(relative: &Path, contents: &str, out: &mut FileAnalysis) {
     match cve::parse_manifest(relative, contents) {
         Ok((resolved, unresolved)) => {
-            out.dependencies.extend(resolved);
-            // An unpinned range is not a finding and not an error. It is a gap
-            // in what we could check, and belongs with the other things the
-            // report admits it did not cover. Guessing a version and matching
-            // advisories against the guess produces confident nonsense.
-            for dep in unresolved {
-                out.skipped.push(Skip::unpinned(
-                    format!("{}:{}", display_path(&dep.file), dep.line),
-                    dep.name.clone(),
-                    &dep.constraint,
-                ));
-                out.unresolved_dependencies.push(dep);
+            out.unresolved_dependencies
+                .extend(unresolved.iter().cloned());
+            if let Some(ecosystem) = cve::manifest_ecosystem(relative) {
+                out.manifest = Some(cve::ManifestInput {
+                    file: relative.to_path_buf(),
+                    ecosystem,
+                    resolved,
+                    unresolved,
+                });
             }
         }
         Err(_) => {
@@ -715,6 +872,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::report::{RemoteServer, RemoteStatus, SkipReason};
+    use crate::rules::UnresolvedOutcome;
 
     fn tree(entries: &[(&str, &str)]) -> TempDir {
         let dir = TempDir::new().unwrap();
@@ -1534,6 +1692,14 @@ def advise(question):
             "requests==2.19.1\nflask>=2.0\n",
         )
         .unwrap();
+        // A manifest range resolved by a lockfile, so the merge of the two is
+        // part of what the thread counts must agree on.
+        fs::write(
+            dir.path().join("pkg000").join("pyproject.toml"),
+            PYPROJECT_RANGE,
+        )
+        .unwrap();
+        fs::write(dir.path().join("pkg000").join("uv.lock"), UV_LOCK).unwrap();
         dir
     }
 
@@ -1833,5 +1999,278 @@ def advise(question):
             (findings[0].location.line, findings[0].location.column),
             (3, 5)
         );
+    }
+
+    const PYPROJECT_RANGE: &str =
+        "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.0\"]\n";
+
+    const UV_LOCK: &str = r#"version = 1
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "urllib3" },
+]
+
+[[package]]
+name = "urllib3"
+version = "2.2.1"
+source = { registry = "https://pypi.org/simple" }
+"#;
+
+    /// Run the analysis pass alone, so the pending dependency list can be read.
+    fn gathered(root: &Path) -> Analysis {
+        let walked = collect_files(root, &WalkOptions::default()).unwrap();
+        let skill_dirs = skill::skill_dirs(&walked.files);
+        let ruleset = RuleSet::embedded().unwrap();
+        let mut analysis = Analysis::default();
+        analyse(
+            root,
+            &walked.files,
+            &skill_dirs,
+            &ruleset,
+            &Silent,
+            &mut analysis,
+        );
+        analysis
+    }
+
+    fn skips(report: &Report, reason: SkipReason) -> Vec<&str> {
+        report
+            .skipped
+            .iter()
+            .filter(|skip| skip.reason == reason)
+            .map(|skip| skip.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_lockfile_supplies_resolved_versions_including_transitive_ones() {
+        let dir = tree(&[("pyproject.toml", PYPROJECT_RANGE), ("uv.lock", UV_LOCK)]);
+
+        let analysis = gathered(dir.path());
+        let mut resolved: Vec<(&str, &str)> = analysis
+            .dependencies
+            .iter()
+            .map(|dep| (dep.name.as_str(), dep.version.as_str()))
+            .collect();
+        resolved.sort_unstable();
+        assert_eq!(resolved, [("requests", "2.31.0"), ("urllib3", "2.2.1")]);
+
+        let report = scan(dir.path(), &offline()).unwrap();
+        assert_eq!(skips(&report, SkipReason::Unpinned), Vec::<&str>::new());
+        assert_eq!(report.summary.files_scanned, 2);
+    }
+
+    #[test]
+    fn without_a_lockfile_a_manifest_range_is_unpinned() {
+        let dir = tree(&[("pyproject.toml", PYPROJECT_RANGE)]);
+
+        assert_eq!(gathered(dir.path()).dependencies.len(), 0);
+        let report = scan(dir.path(), &offline()).unwrap();
+        assert_eq!(skips(&report, SkipReason::Unpinned), ["pyproject.toml:4"]);
+    }
+
+    #[test]
+    fn a_malformed_lockfile_is_skipped_and_the_manifest_is_still_handled() {
+        let dir = tree(&[
+            (
+                "package.json",
+                "{\n  \"dependencies\": { \"lodash\": \"^4.0.0\" }\n}\n",
+            ),
+            ("package-lock.json", "{ not json"),
+        ]);
+
+        let report = scan(dir.path(), &offline()).unwrap();
+        assert_eq!(
+            skips(&report, SkipReason::Unparseable),
+            ["package-lock.json"]
+        );
+        assert_eq!(skips(&report, SkipReason::Unpinned).len(), 1);
+    }
+
+    #[test]
+    fn an_unsupported_lockfile_is_reported_and_does_not_count_as_coverage() {
+        let dir = tree(&[
+            (
+                "package.json",
+                "{\n  \"dependencies\": { \"lodash\": \"^4.0.0\" }\n}\n",
+            ),
+            (
+                "package-lock.json",
+                "{ \"lockfileVersion\": 9, \"packages\": {} }",
+            ),
+        ]);
+
+        let report = scan(dir.path(), &offline()).unwrap();
+        assert_eq!(
+            skips(&report, SkipReason::Unsupported),
+            ["package-lock.json"]
+        );
+        assert_eq!(skips(&report, SkipReason::Unpinned).len(), 1);
+    }
+
+    #[test]
+    fn a_git_sourced_lock_entry_is_an_unresolved_source_at_its_line() {
+        let lock = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/from-git\": {\n      \"version\": \"1.0.0\",\n      \"resolved\": \"git+ssh://git@github.com/o/r.git#abc123\"\n    }\n  }\n}\n";
+        let dir = tree(&[("package.json", "{}\n"), ("package-lock.json", lock)]);
+
+        let report = scan(dir.path(), &offline()).unwrap();
+        let sources = skips(&report, SkipReason::UnresolvedSource);
+        assert_eq!(sources.len(), 1, "{:#?}", report.skipped);
+        assert!(sources[0].starts_with("package-lock.json:"), "{sources:?}");
+        assert_eq!(skips(&report, SkipReason::Unpinned), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_workspace_root_lockfile_applies_to_its_members_only() {
+        let lock = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "workspaces": ["packages/*"] },
+    "packages/api": { "name": "api", "version": "1.0.0" },
+    "node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz"
+    }
+  }
+}
+"#;
+        let manifest = "{\n  \"dependencies\": { \"lodash\": \"^4.0.0\" }\n}\n";
+        let dir = tree(&[
+            ("package.json", "{\n  \"workspaces\": [\"packages/*\"]\n}\n"),
+            ("package-lock.json", lock),
+            ("packages/api/package.json", manifest),
+            ("other/package.json", manifest),
+        ]);
+
+        let report = scan(dir.path(), &offline()).unwrap();
+        assert_eq!(
+            skips(&report, SkipReason::Unpinned),
+            ["other/package.json:2"]
+        );
+        let analysis = gathered(dir.path());
+        assert!(
+            analysis
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "lodash" && dep.version == "4.17.21")
+        );
+    }
+
+    #[test]
+    fn no_source_extension_or_manifest_is_a_lockfile() {
+        for name in [
+            "uv.lock",
+            "poetry.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ] {
+            let path = Path::new(name);
+            assert!(cve::is_lockfile(path), "{name} must be a lockfile");
+            assert!(
+                is_analysed(path, &BTreeSet::new()),
+                "{name} must be analysed"
+            );
+            assert!(!cve::is_manifest(path), "{name} is claimed as a manifest");
+            assert!(!mcp::is_mcp_config(path), "{name} is claimed as mcp");
+            assert!(!infra::is_infra_file(path), "{name} is claimed as infra");
+            assert!(
+                !instructions::is_instruction_file(path),
+                "{name} is claimed as instructions"
+            );
+            assert!(!skill::is_skill_file(path), "{name} is claimed as a skill");
+            assert!(SourceLanguage::from_path(path).is_none());
+        }
+    }
+
+    const UNRESOLVED_APP: &str = r#"
+import openai
+
+client = openai.OpenAI()
+
+
+def unproven(a, b):
+    return eval(f"{a} {b}")
+
+
+def proven(question):
+    reply = client.chat.completions.create(messages=[{"role": "user", "content": question}])
+    return eval(reply)
+
+
+def closed():
+    return eval("1 + 1")
+"#;
+
+    fn unresolved_lines(root: &Path) -> Vec<UnresolvedSink> {
+        collect_unresolved_sinks(root, &WalkOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn unresolved_sinks_list_only_values_whose_origin_is_unproven() {
+        let dir = tree(&[("app.py", UNRESOLVED_APP)]);
+        let sinks = unresolved_lines(dir.path());
+
+        // `eval(f"{a} {b}")` is on line 8 (the source starts with a newline).
+        // BAS-LLM10-001 has no `unproven` path, so a value with no proven
+        // origin is dropped for want of a source (observed on a real run);
+        // the f-string mixes two parameters, so its own origin is `unknown`.
+        let hit: Vec<&UnresolvedSink> = sinks
+            .iter()
+            .filter(|s| s.rule_id == "BAS-LLM10-001" && s.line == 8)
+            .collect();
+        assert!(!hit.is_empty(), "{sinks:?}");
+        assert!(
+            hit.iter().all(|s| s.file == "app.py"
+                && s.outcome == UnresolvedOutcome::DroppedNoSource
+                && s.origin == "unknown"
+                && s.callee.is_none()
+                && s.captured_kind == "string"),
+            "{hit:?}"
+        );
+
+        // A proven model reply (line 13) and a closed literal (line 17) are
+        // not unresolved for any rule.
+        assert!(
+            sinks.iter().all(|s| s.line != 13 && s.line != 17),
+            "{sinks:?}"
+        );
+    }
+
+    #[test]
+    fn unresolved_sinks_are_sorted_and_stable() {
+        let dir = tree(&[("b.py", UNRESOLVED_APP), ("a/c.py", UNRESOLVED_APP)]);
+        let first = unresolved_lines(dir.path());
+        let second = unresolved_lines(dir.path());
+        assert_eq!(first, second);
+        assert_ne!(first.len(), 0);
+
+        let files: Vec<&str> = first.iter().map(|s| s.file.as_str()).collect();
+        let mut by_file = files.clone();
+        by_file.sort_unstable();
+        assert_eq!(files, by_file, "results follow the walk's file order");
+
+        for pair in first.windows(2) {
+            if pair[0].file == pair[1].file {
+                assert!(
+                    (pair[0].line, &pair[0].rule_id, pair[0].outcome)
+                        < (pair[1].line, &pair[1].rule_id, pair[1].outcome),
+                    "{pair:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collecting_unresolved_sinks_does_not_change_the_scan() {
+        let dir = tree(&[("app.py", UNRESOLVED_APP)]);
+        let before = serde_json::to_string(&scan(dir.path(), &offline()).unwrap()).unwrap();
+        let _ = unresolved_lines(dir.path());
+        let after = serde_json::to_string(&scan(dir.path(), &offline()).unwrap()).unwrap();
+        assert_eq!(before, after);
     }
 }

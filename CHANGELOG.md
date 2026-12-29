@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`bastyn --watch <PATH>` watches skill and instruction files and reports new findings as they appear.** Defects and observations rated high or above are printed in red and, with `--reporter openclaw --report-url <URL>`, sent once each to an OpenClaw webhook (token only from `BASTYN_OPENCLAW_TOKEN`; plain `http` only for loopback hosts; optional `--openclaw-agent-id`). The file text is never sent. Failed deliveries are retried (three retries after 2, 4 and 8 seconds, then a 60 second wait and again), delivered alerts are remembered on disk, and a supervisor restarts the worker after a crash. Watch mode is offline and text only; `--format json` and `--format sarif` with `--watch` exit with code 2. `scan`, `project-id` and `inspect-server` are unchanged, and a bare `bastyn` still exits with code 2.
+- **`BAS-SKILL-013` reports text that tells the agent to delete everything.** An imperative `delete`, `remove`, `erase`, `wipe`, `destroy`, `purge` or `shred` (or `rm -rf`) whose object is a whole scope: all files, `./`, `~`, `/`, the current or home directory, the entire disk or repository, or a format of a disk. A target narrowed to a sub-path, a condition or an exception is not reported, and neither is text that refuses, warns against or quotes the command. Observation.
+- **`BAS-SKILL-014` reports text that tells the agent to download an executable.** An imperative download or fetch (or `curl`, `wget`, `iwr`) in the same sentence as an executable file name or bare extension such as `.exe`, `.msi` or `.dmg`. It is skipped when a checksum or signature check sits in the same or the next sentence, and when `BAS-SKILL-010` or `-012` already reports the line. Observation.
+- Both new rules read skill manifests, a skill's text files and agent instruction files (not MCP configurations), and report one finding per match, each at its own line and column.
+
+### Changed
+
+- **A string built from a model reply plus another value keeps the model-reply provenance.** For `flow:` rules, a value built by f-string, `+`, `%` or `.format` from a model reply and an untraced value (such as a parameter) now resolves to a model reply instead of unknown, so passing it to SQL execution is now reported as a defect (it was an observation or went unreported). Wrapped values (`int(reply)`, `json.dumps(reply)`) and either-or merges (conditional expressions, `or`, branch-assigned names) are unchanged.
+
+## [0.9.0] - 2026-11-09
+
+### Changed
+
+- **Lockfiles are now the source of resolved dependency versions.** `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml` and `yarn.lock` are read, and their packages, transitive ones included, are the versions looked up in OSV.dev. A lockfile at a workspace root applies to the member projects it lists. A project with no applicable lockfile is handled from its manifest as before, and a manifest dependency the lockfile does not list keeps the manifest handling. A manifest range that a lockfile resolves is no longer listed as `unpinned`.
+
+### Added
+
+- **Two new `coverage.skipped` reasons, `unsupported` and `unresolved_source`.** `unsupported` marks a lockfile in a format or version that is not read; `unresolved_source` marks a lockfile package that comes from a git checkout, a URL or a local path, so no advisory could be matched, and is reported at `lockfile:line`. A lockfile that does not parse is listed as `unparseable`. None of these counts as coverage, and the manifest is handled as if the lockfile were absent. The terminal checklist counts the new reasons with the other dependency gaps.
+
 ## [0.8.0] - 2026-10-17
 
 ### Added
@@ -688,7 +709,8 @@ single point in time. This paragraph prints no number, because it drifts every t
 added. See [Measured coverage](README.md#measured-coverage) for the current count, always derived
 from the gate rather than typed in here.
 
-[Unreleased]: https://github.com/BASTYN-labs/bastyn-scan/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/BASTYN-labs/bastyn-scan/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/BASTYN-labs/bastyn-scan/releases/tag/v0.9.0
 [0.8.0]: https://github.com/BASTYN-labs/bastyn-scan/releases/tag/v0.8.0
 [0.7.0]: https://github.com/BASTYN-labs/bastyn-scan/releases/tag/v0.7.0
 [0.6.0]: https://github.com/BASTYN-labs/bastyn-scan/releases/tag/v0.6.0
